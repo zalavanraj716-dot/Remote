@@ -60,7 +60,6 @@ data class RemoteUiState(
 class RemoteController(private val context: Context) {
     private val prefs = context.getSharedPreferences("remote_prefs", Context.MODE_PRIVATE)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-
     private val _state = MutableStateFlow(RemoteUiState())
     val state: StateFlow<RemoteUiState> = _state
 
@@ -95,10 +94,7 @@ class RemoteController(private val context: Context) {
     fun selectMode(mode: ConnectionMode) {
         prefs.edit().putString("mode", mode.name).apply()
         _state.value = _state.value.copy(
-            mode = mode,
-            isConnected = false,
-            connectedDevice = null,
-            discoveredDevices = emptyList(),
+            mode = mode, isConnected = false, connectedDevice = null, discoveredDevices = emptyList(),
             statusText = when (mode) {
                 ConnectionMode.BLUETOOTH -> "Bluetooth TV શોધી રહ્યું છે..."
                 ConnectionMode.WIFI -> "Wi-Fi પર Android TV શોધી રહ્યું છે..."
@@ -115,10 +111,7 @@ class RemoteController(private val context: Context) {
     fun scanForCurrentMode() {
         when (_state.value.mode) {
             ConnectionMode.BLUETOOTH -> loadPairedBluetoothDevices()
-            ConnectionMode.WIFI -> {
-                startNsdDiscovery()
-                scanSubnet(ConnectionMode.WIFI)
-            }
+            ConnectionMode.WIFI -> { startNsdDiscovery(); scanSubnet(ConnectionMode.WIFI) }
             ConnectionMode.HOTSPOT -> scanSubnet(ConnectionMode.HOTSPOT)
         }
     }
@@ -130,8 +123,7 @@ class RemoteController(private val context: Context) {
                 if (_state.value.autoConnect && !_state.value.isConnected) {
                     val mode = _state.value.mode
                     if (mode == ConnectionMode.BLUETOOTH) {
-                        val lastMac = prefs.getString("last_bt_mac", null)
-                        if (lastMac != null) connectBluetoothByMac(lastMac)
+                        prefs.getString("last_bt_mac", null)?.let { connectBluetoothByMac(it) }
                     } else {
                         val lastIp = prefs.getString("last_tv_ip", null)
                         val lastPort = prefs.getInt("last_tv_port", 5555)
@@ -170,8 +162,7 @@ class RemoteController(private val context: Context) {
                                     btConnectedHost = device
                                     prefs.edit().putString("last_bt_mac", device.address).apply()
                                     _state.value = _state.value.copy(
-                                        mode = ConnectionMode.BLUETOOTH,
-                                        isConnected = true,
+                                        mode = ConnectionMode.BLUETOOTH, isConnected = true,
                                         connectedDevice = TvDevice(device.name ?: "Bluetooth TV", device.address, ConnectionMode.BLUETOOTH),
                                         statusText = "BT Connected: ${device.name ?: device.address}"
                                     )
@@ -198,9 +189,7 @@ class RemoteController(private val context: Context) {
                 discoveredDevices = paired,
                 statusText = if (paired.isEmpty()) "પહેલા ફોન Bluetooth માં TV Pair કરો" else "${paired.size} Paired ડિવાઇસ મળ્યા"
             )
-        }.onFailure {
-            _state.value = _state.value.copy(statusText = "Bluetooth Permission આપો")
-        }
+        }.onFailure { _state.value = _state.value.copy(statusText = "Bluetooth Permission આપો") }
     }
 
     @SuppressLint("MissingPermission")
@@ -230,17 +219,14 @@ class RemoteController(private val context: Context) {
                     statusText = "Connected: $ip ($activePort)"
                 )
             } else {
-                _state.value = _state.value.copy(statusText = "$ip પર TV મળ્યું નથી (IP/Wi-Fi તપાસો)")
+                _state.value = _state.value.copy(statusText = "$ip પર TV મળ્યું નથી")
             }
         }
     }
 
     fun connectDevice(device: TvDevice) {
-        if (device.mode == ConnectionMode.BLUETOOTH) {
-            connectBluetoothByMac(device.address)
-        } else {
-            connectManualIp(device.address, device.port)
-        }
+        if (device.mode == ConnectionMode.BLUETOOTH) connectBluetoothByMac(device.address)
+        else connectManualIp(device.address, device.port)
     }
 
     @Suppress("DEPRECATION")
@@ -254,8 +240,7 @@ class RemoteController(private val context: Context) {
                         override fun onResolveFailed(si: NsdServiceInfo, code: Int) {}
                         override fun onServiceResolved(si: NsdServiceInfo) {
                             val ip = si.host?.hostAddress ?: return
-                            val tv = TvDevice(si.serviceName, ip, _state.value.mode, si.port)
-                            addDiscoveredDevice(tv)
+                            addDiscoveredDevice(TvDevice(si.serviceName, ip, _state.value.mode, si.port))
                         }
                     })
                 }
@@ -296,9 +281,7 @@ class RemoteController(private val context: Context) {
                 val first = found.first()
                 prefs.edit().putString("last_tv_ip", first.address).putInt("last_tv_port", first.port).apply()
                 _state.value = _state.value.copy(
-                    isConnected = true,
-                    connectedDevice = first,
-                    statusText = "Auto-Connected: ${first.address}"
+                    isConnected = true, connectedDevice = first, statusText = "Auto-Connected: ${first.address}"
                 )
             } else if (!_state.value.isConnected && found.isEmpty()) {
                 _state.value = _state.value.copy(statusText = "TV મળ્યું નથી — TV ચાલુ થતાં જ Auto-Connect થશે")
@@ -326,8 +309,7 @@ class RemoteController(private val context: Context) {
                 while (addrs.hasMoreElements()) {
                     val addr = addrs.nextElement()
                     if (addr is Inet4Address && !addr.isLoopbackAddress) {
-                        val ip = addr.hostAddress ?: continue
-                        val parts = ip.split(".")
+                        val parts = (addr.hostAddress ?: continue).split(".")
                         if (parts.size == 4) result.add("${parts[0]}.${parts[1]}.${parts[2]}")
                     }
                 }
@@ -338,13 +320,8 @@ class RemoteController(private val context: Context) {
 
     private fun checkPortOpen(ip: String, port: Int, timeoutMs: Int): Boolean {
         return try {
-            Socket().use { s ->
-                s.connect(InetSocketAddress(ip, port), timeoutMs)
-                true
-            }
-        } catch (_: Exception) {
-            false
-        }
+            Socket().use { it.connect(InetSocketAddress(ip, port), timeoutMs); true }
+        } catch (_: Exception) { false }
     }
 
     @SuppressLint("MissingPermission")
@@ -374,7 +351,7 @@ class RemoteController(private val context: Context) {
             val ip = st.connectedDevice?.address ?: prefs.getString("last_tv_ip", null)
             if (ip != null) {
                 val cmd = if (key.appPkg != null) {
-                    "shell:monkey -p ${key.appPkg} -c android.intent.category.LEANBACK_LAUNCHER 1 \vert{}\vert{} monkey -p${key.appPkg} 1"
+                    "shell:monkey -p ${key.appPkg} -c android.intent.category.LEANBACK_LAUNCHER 1 || monkey -p ${key.appPkg} 1"
                 } else {
                     "shell:input keyevent ${key.adbKey}"
                 }
@@ -390,9 +367,9 @@ class RemoteController(private val context: Context) {
             Socket().use { socket ->
                 socket.connect(InetSocketAddress(ip, 5555), 800)
                 val out = DataOutputStream(socket.getOutputStream())
-                writeAdbPacket(out, 0x4e584e43, 0x01000000, 4096, "host::\u0000".toByteArray())
+                writeAdbPacket(out, 0x4e584e43, 0x01000000, 4096, "host::".toByteArray() + byteArrayOf(0))
                 Thread.sleep(60)
-                writeAdbPacket(out, 0x4e45504f, 1, 0, "$command\u0000".toByteArray())
+                writeAdbPacket(out, 0x4e45504f, 1, 0, command.toByteArray() + byteArrayOf(0))
                 out.flush()
             }
         }
