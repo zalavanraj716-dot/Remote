@@ -27,13 +27,15 @@ object AppUpdater {
 
     @Suppress("DEPRECATION")
     fun getCurrentVersion(context: Context): String {
-        return runCatching {
+        return try {
             context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "1.0.0"
-        }.getOrDefault("1.0.0")
+        } catch (_: Exception) {
+            "1.0.0"
+        }
     }
 
     suspend fun checkForUpdate(context: Context): UpdateInfo? = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
             val current = getCurrentVersion(context)
             val conn = (URL(RELEASES_API).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
@@ -65,7 +67,9 @@ object AppUpdater {
                 notes = notes,
                 isNewer = apkUrl.isNotBlank() && isVersionNewer(latest, current)
             )
-        }.getOrNull()
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun isVersionNewer(remote: String, current: String): Boolean {
@@ -97,7 +101,7 @@ object AppUpdater {
             return@withContext "પહેલા 'Install unknown apps' ચાલુ કરી ફરી Update દબાવો"
         }
 
-        runCatching {
+        try {
             var urlStr = apkUrl
             var conn: HttpURLConnection
             var redirects = 0
@@ -116,7 +120,7 @@ object AppUpdater {
                 } else break
             }
 
-            val total = conn.contentLengthLong
+            val total = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) conn.contentLengthLong else conn.contentLength.toLong()
             val outFile = File(context.cacheDir, "remote_update.apk")
             if (outFile.exists()) outFile.delete()
 
@@ -144,8 +148,8 @@ object AppUpdater {
                 context.startActivity(installIntent)
             }
             "ઇન્સ્ટોલર ખુલી ગયું છે — 'Update' દબાવો"
-        }.getOrElse {
-            "ડાઉનલોડ નિષ્ફળ: ${it.localizedMessage ?: "ઇન્ટરનેટ તપાસો"}"
+        } catch (e: Exception) {
+            "ડાઉનલોડ નિષ્ફળ: ${e.localizedMessage ?: "ઇન્ટરનેટ તપાસો"}"
         }
     }
 }

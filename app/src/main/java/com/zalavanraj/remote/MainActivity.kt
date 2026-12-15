@@ -697,14 +697,16 @@ fun UpdateAppDialog(
     onDismiss: () -> Unit,
     onUpdateNow: (String) -> Unit
 ) {
+    val newUpdate = info?.takeIf { it.isNewer }
+
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (info?.isNewer == true) "નવું અપડેટ: v${info.latestVersion}" else "એપ અપડેટ") },
+        title = { Text(if (newUpdate != null) "નવું અપડેટ: v${newUpdate.latestVersion}" else "એપ અપડેટ") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("હાલનું વર્ઝન: v$currentVersion", fontSize = 13.sp)
-                if (info?.isNewer == true) {
-                    Text(info.notes, fontSize = 12.sp)
+                if (newUpdate != null) {
+                    Text(newUpdate.notes, fontSize = 12.sp)
                 }
                 if (statusText.isNotBlank()) {
                     Text(statusText, fontSize = 13.sp, fontWeight = FontWeight.Medium)
@@ -718,8 +720,8 @@ fun UpdateAppDialog(
             }
         },
         confirmButton = {
-            if (info?.isNewer == true && progress < 0f) {
-                Button(onClick = { onUpdateNow(info.apkUrl) }) {
+            if (newUpdate != null && progress < 0f) {
+                Button(onClick = { onUpdateNow(newUpdate.apkUrl) }) {
                     Text("Update Now")
                 }
             } else {
@@ -727,7 +729,7 @@ fun UpdateAppDialog(
             }
         },
         dismissButton = {
-            if (info?.isNewer == true && progress < 0f) {
+            if (newUpdate != null && progress < 0f) {
                 TextButton(onClick = onDismiss) { Text("પછીથી") }
             }
         }
