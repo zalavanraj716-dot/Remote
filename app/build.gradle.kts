@@ -11,13 +11,27 @@ android {
         applicationId = "com.zalavanraj.remote"
         minSdk = 21
         targetSdk = 34
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 3
+        versionName = "1.2.0"
+    }
+
+    signingConfigs {
+        create("fixed") {
+            storeFile = file("remote.p12")
+            storePassword = "remote1234"
+            keyAlias = "remote"
+            keyPassword = "remote1234"
+            storeType = "PKCS12"
+        }
     }
 
     buildTypes {
+        getByName("debug") {
+            signingConfig = signingConfigs.getByName("fixed")
+        }
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("fixed")
         }
     }
 

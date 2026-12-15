@@ -18,6 +18,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -97,12 +98,22 @@ fun RemoteAppRoot() {
     val uiState by controller.state.collectAsState()
     var isNightMode by remember { mutableStateOf(true) }
     var showConnectDialog by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    var updateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
+    var showUpdateDialog by remember { mutableStateOf(false) }
+    var updateStatus by remember { mutableStateOf("") }
+    var downloadProgress by remember { mutableStateOf(-1f) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { controller.scanForCurrentMode() }
 
     LaunchedEffect(Unit) {
+        val info = AppUpdater.checkForUpdate(context)
+        if (info != null) {
+            updateInfo = info
+            if (info.isNewer) showUpdateDialog = true
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             permissionLauncher.launch(
                 arrayOf(
@@ -168,7 +179,35 @@ fun RemoteAppRoot() {
                         )
                     }
 
-                    Spacer(Modifier.width(12.dp))
+                    Spacer(Modifier.width(8.dp))
+
+                    Button3D(
+                        palette = p,
+                        shape = CircleShape,
+                        size = 46.dp,
+                        onClick = {
+                            showUpdateDialog = true
+                            updateStatus = "અપડેટ ચેક થઈ રહ્યું છે..."
+                            scope.launch {
+                                val info = AppUpdater.checkForUpdate(context)
+                                updateInfo = info
+                                updateStatus = when {
+                                    info == null -> "અપડેટ ચેક ન થઈ શક્યું (ઇન્ટરનેટ/Public Repo તપાસો)"
+                                    info.isNewer -> "નવું અપડેટ ઉપલબ્ધ છે!"
+                                    else -> "તમારી એપ અપ-ટુ-ડેટ છે (v${info.currentVersion})"
+                                }
+                            }
+                        }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.SystemUpdate,
+                            contentDescription = "Update",
+                            tint = if (updateInfo?.isNewer == true) Color(0xFF22C55E) else p.accent,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+
+                    Spacer(Modifier.width(8.dp))
 
                     Button3D(
                         palette = p,
@@ -384,6 +423,29 @@ fun RemoteAppRoot() {
                     showConnectDialog = false
                 },
                 onToggleAuto = { controller.toggleAutoConnect(it) }
+            )
+        }
+
+        if (showUpdateDialog) {
+            UpdateAppDialog(
+                currentVersion = AppUpdater.getCurrentVersion(context),
+                info = updateInfo,
+                statusText = updateStatus,
+                progress = downloadProgress,
+                onDismiss = {
+                    if (downloadProgress < 0f || downloadProgress >= 1f) showUpdateDialog = false
+                },
+                onUpdateNow = { url ->
+                    downloadProgress = -2f
+                    updateStatus = "નવું APK ડાઉનલોડ થઈ રહ્યું છે..."
+                    scope.launch {
+                        val msg = AppUpdater.downloadAndInstall(context, url) { pVal ->
+                            downloadProgress = pVal
+                        }
+                        updateStatus = msg
+                        downloadProgress = -1f
+                    }
+                }
             )
         }
     }
@@ -621,6 +683,53 @@ fun ConnectTvDialog(
         },
         dismissButton = {
             TextButton(onClick = onScan) { Text("Rescan") }
+        }
+    )
+}
+
+
+@Composable
+fun UpdateAppDialog(
+    currentVersion: String,
+    info: UpdateInfo?,
+    statusText: String,
+    progress: Float,
+    onDismiss: () -> Unit,
+    onUpdateNow: (String) -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (info?.isNewer == true) "નવું અપડેટ: v${info.latestVersion}" else "એપ અપડેટ") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("હાલનું વર્ઝન: v$currentVersion", fontSize = 13.sp)
+                if (info?.isNewer == true) {
+                    Text(info.notes, fontSize = 12.sp)
+                }
+                if (statusText.isNotBlank()) {
+                    Text(statusText, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                }
+                if (progress == -2f) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                } else if (progress >= 0f) {
+                    LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+                    Text("${(progress * 100).toInt()}%", fontSize = 12.sp)
+                }
+            }
+        },
+        confirmButton = {
+            if (info?.isNewer == true && progress < 0f) {
+                Button(onClick = { onUpdateNow(info.apkUrl) }) {
+                    Text("Update Now")
+                }
+            } else {
+                TextButton(onClick = onDismiss) { Text("OK") }
+            }
+        },
+        dismissButton = {
+            if (info?.isNewer == true && progress < 0f) {
+                TextButton(onClick = onDismiss) { Text("પછીથી") }
+            }
         }
     )
 }
