@@ -79,21 +79,23 @@ fun RemoteAppRoot() {
         ActivityResultContracts.RequestMultiplePermissions()
     ) { controller.scanForCurrentMode() }
 
+    val settingsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { controller.scanForCurrentMode() }
+
     LaunchedEffect(Unit) {
         val info = AppUpdater.checkForUpdate(context)
         if (info != null) {
             updateInfo = info
             if (info.isNewer) showUpdateDialog = true
         }
+        val perms = mutableListOf(Manifest.permission.ACCESS_FINE_LOCATION)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            permissionLauncher.launch(
-                arrayOf(
-                    Manifest.permission.BLUETOOTH_CONNECT,
-                    Manifest.permission.BLUETOOTH_SCAN,
-                    Manifest.permission.BLUETOOTH_ADVERTISE
-                )
-            )
+            perms.add(Manifest.permission.BLUETOOTH_CONNECT)
+            perms.add(Manifest.permission.BLUETOOTH_SCAN)
+            perms.add(Manifest.permission.BLUETOOTH_ADVERTISE)
         }
+        permissionLauncher.launch(perms.toTypedArray())
     }
 
     DisposableEffect(Unit) {
@@ -380,6 +382,14 @@ fun RemoteAppRoot() {
                     controller.selectMode(mode)
                     showMenuDialog = false
                     showConnectDialog = true
+                    val isOn = when (mode) {
+                        ConnectionMode.BLUETOOTH -> controller.isBluetoothEnabled()
+                        ConnectionMode.WIFI -> controller.isWifiEnabled()
+                        ConnectionMode.HOTSPOT -> controller.isHotspotEnabled()
+                    }
+                    if (!isOn) {
+                        openPhoneSettingForMode(context, mode) { settingsLauncher.launch(it) }
+                    }
                 },
                 onToggleTheme = { isNightMode = !isNightMode },
                 onToggleSound = {
@@ -413,12 +423,20 @@ fun RemoteAppRoot() {
         }
 
         if (showConnectDialog) {
+            val radioOn = when (uiState.mode) {
+                ConnectionMode.BLUETOOTH -> controller.isBluetoothEnabled()
+                ConnectionMode.WIFI -> controller.isWifiEnabled()
+                ConnectionMode.HOTSPOT -> controller.isHotspotEnabled()
+            }
             ConnectTvDialog(
                 state = uiState,
+                isRadioOn = radioOn,
                 onDismiss = { showConnectDialog = false },
+                onOpenSettings = { openPhoneSettingForMode(context, uiState.mode) { settingsLauncher.launch(it) } },
+                onMakeBtVisible = { makePhoneVisibleForTvBluetooth { settingsLauncher.launch(it) } },
                 onScan = { controller.scanForCurrentMode() },
-                onSelectDevice = { controller.connectDevice(it); showConnectDialog = false },
-                onManualConnect = { ip -> controller.connectManualIp(ip); showConnectDialog = false },
+                onSelectDevice = { controller.connectDevice(it) },
+                onManualConnect = { ip -> controller.connectManualIp(ip) },
                 onToggleAuto = { controller.toggleAutoConnect(it) }
             )
         }
@@ -599,113 +617,6 @@ fun DraggableOttCell(
     ) {
         content(dragging)
     }
-}
-
-@Composable
-fun QuickControlDialog(
-    state: RemoteUiState,
-    isNightMode: Boolean,
-    soundEnabled: Boolean,
-    hasUpdate: Boolean,
-    onDismiss: () -> Unit,
-    onSelectMode: (ConnectionMode) -> Unit,
-    onToggleTheme: () -> Unit,
-    onToggleSound: () -> Unit,
-    onResetLayout: () -> Unit,
-    onCheckUpdate: () -> Unit
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Remote કંટ્રોલ મેનુ", fontWeight = FontWeight.Bold) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("સ્ટેટસ: ${state.statusText}", fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    FilledTonalButton(onClick = { onSelectMode(ConnectionMode.BLUETOOTH) }, modifier = Modifier.weight(1f), contentPadding = PaddingValues(4.dp)) {
-                        Text("BT", fontSize = 12.sp)
-                    }
-                    FilledTonalButton(onClick = { onSelectMode(ConnectionMode.WIFI) }, modifier = Modifier.weight(1f), contentPadding = PaddingValues(4.dp)) {
-                        Text("Wi-Fi", fontSize = 12.sp)
-                    }
-                    FilledTonalButton(onClick = { onSelectMode(ConnectionMode.HOTSPOT) }, modifier = Modifier.weight(1f), contentPadding = PaddingValues(4.dp)) {
-                        Text("Hotspot", fontSize = 12.sp)
-                    }
-                }
-
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text(if (isNightMode) "Night Mode" else "White Mode", fontSize = 14.sp)
-                    Switch(checked = isNightMode, onCheckedChange = { onToggleTheme() })
-                }
-
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text("Keyboard Sound", fontSize = 14.sp)
-                    Switch(checked = soundEnabled, onCheckedChange = { onToggleSound() })
-                }
-
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = onResetLayout, modifier = Modifier.weight(1f), contentPadding = PaddingValues(6.dp)) {
-                        Text("Reset Layout", fontSize = 12.sp)
-                    }
-                    OutlinedButton(onClick = onCheckUpdate, modifier = Modifier.weight(1f), contentPadding = PaddingValues(6.dp)) {
-                        Text(if (hasUpdate) "Update ★" else "Update", fontSize = 12.sp)
-                    }
-                }
-                Text("ટિપ: કોઈપણ બટન કે D-Pad દબાવી રાખીને (Long-Press) આઘા-પાછા કરી શકાશે.", fontSize = 11.sp)
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) { Text("બંધ કરો") }
-        }
-    )
-}
-
-@Composable
-fun ConnectTvDialog(
-    state: RemoteUiState,
-    onDismiss: () -> Unit,
-    onScan: () -> Unit,
-    onSelectDevice: (TvDevice) -> Unit,
-    onManualConnect: (String) -> Unit,
-    onToggleAuto: (Boolean) -> Unit
-) {
-    var ipInput by remember { mutableStateOf(state.connectedDevice?.address ?: "192.168.43.") }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("${state.mode.name} કનેક્શન") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("Auto-Connect (TV ચાલુ થતાં જ)", fontSize = 13.sp)
-                    Switch(checked = state.autoConnect, onCheckedChange = onToggleAuto)
-                }
-                if (state.isScanning) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                if (state.discoveredDevices.isEmpty()) {
-                    Text(
-                        if (state.mode == ConnectionMode.BLUETOOTH) "ફોન Bluetooth માં TV Pair કરી Rescan દબાવો."
-                        else "TV શોધી રહ્યું છે... અથવા નીચે IP નાખો.", fontSize = 12.sp
-                    )
-                } else {
-                    state.discoveredDevices.forEach { dev ->
-                        OutlinedButton(onClick = { onSelectDevice(dev) }, modifier = Modifier.fillMaxWidth()) {
-                            Text("${dev.name} (${dev.address})", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-                }
-                if (state.mode != ConnectionMode.BLUETOOTH) {
-                    OutlinedTextField(value = ipInput, onValueChange = { ipInput = it }, label = { Text("TV IP Address") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                }
-            }
-        },
-        confirmButton = {
-            if (state.mode != ConnectionMode.BLUETOOTH) {
-                TextButton(onClick = { if (ipInput.isNotBlank()) onManualConnect(ipInput.trim()) }) { Text("Connect IP") }
-            } else {
-                TextButton(onClick = onDismiss) { Text("OK") }
-            }
-        },
-        dismissButton = { TextButton(onClick = onScan) { Text("Rescan") } }
-    )
 }
 
 @Composable

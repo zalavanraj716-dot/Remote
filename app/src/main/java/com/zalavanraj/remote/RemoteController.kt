@@ -2,20 +2,23 @@ package com.zalavanraj.remote
 
 import android.annotation.SuppressLint
 import android.bluetooth.*
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import java.io.DataOutputStream
+import java.io.File
 import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.Socket
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.util.concurrent.Executors
 
 enum class ConnectionMode { BLUETOOTH, WIFI, HOTSPOT }
@@ -45,7 +48,13 @@ enum class RemoteKey(val adbKey: Int, val kbCode: Int = 0, val consumerCode: Int
     PRIME(0, appPkg = "com.amazon.amazonvideo.livingroom")
 }
 
-data class TvDevice(val name: String, val address: String, val mode: ConnectionMode, val port: Int = 5555)
+data class TvDevice(
+    val name: String,
+    val address: String,
+    val mode: ConnectionMode,
+    val port: Int = 5555,
+    val tag: String = ""
+)
 
 data class RemoteUiState(
     val mode: ConnectionMode = ConnectionMode.WIFI,
@@ -60,6 +69,7 @@ data class RemoteUiState(
 class RemoteController(private val context: Context) {
     private val prefs = context.getSharedPreferences("remote_prefs", Context.MODE_PRIVATE)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val adbClient = AdbClient(context)
     private val _state = MutableStateFlow(RemoteUiState())
     val state: StateFlow<RemoteUiState> = _state
 
@@ -67,7 +77,9 @@ class RemoteController(private val context: Context) {
     private var btConnectedHost: BluetoothDevice? = null
     private var btAdapter: BluetoothAdapter? = null
     private var nsdManager: NsdManager? = null
-    private var nsdListener: NsdManager.DiscoveryListener? = null
+    private val nsdListeners = mutableListOf<NsdManager.DiscoveryListener>()
+    private var btReceiverRegistered = false
+    private var scanJob: Job? = null
     private var autoLoopJob: Job? = null
 
     private val hidDescriptor = intArrayOf(
@@ -81,14 +93,77 @@ class RemoteController(private val context: Context) {
         0xC0
     ).map { it.toByte() }.toByteArray()
 
+    private val btReceiver = object : BroadcastReceiver() {
+        @SuppressLint("MissingPermission")
+        @Suppress("DEPRECATION")
+        override fun onReceive(ctx: Context?, intent: Intent?) {
+            when (intent?.action) {
+                BluetoothDevice.ACTION_FOUND -> {
+                    val dev = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
+                    val name = dev.name ?: return
+                    addDiscoveredDevice(TvDevice(name, dev.address, ConnectionMode.BLUETOOTH, 0, "Nearby"))
+                }
+                BluetoothAdapter.ACTION_DISCOVERY_FINISHED -> {
+                    if (_state.value.mode == ConnectionMode.BLUETOOTH) {
+                        _state.value = _state.value.copy(isScanning = false)
+                    }
+                }
+                BluetoothDevice.ACTION_BOND_STATE_CHANGED -> {
+                    val dev = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
+                    val bond = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.BOND_NONE)
+                    if (bond == BluetoothDevice.BOND_BONDED) {
+                        connectBluetoothByMac(dev.address)
+                    }
+                }
+            }
+        }
+    }
+
     init {
         val btMgr = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
         btAdapter = btMgr?.adapter
         nsdManager = context.getSystemService(Context.NSD_SERVICE) as? NsdManager
         val savedMode = prefs.getString("mode", ConnectionMode.WIFI.name) ?: ConnectionMode.WIFI.name
         _state.value = _state.value.copy(mode = runCatching { ConnectionMode.valueOf(savedMode) }.getOrDefault(ConnectionMode.WIFI))
+        registerBtReceiver()
         setupBluetoothHid()
         startAutoConnectLoop()
+    }
+
+    fun isBluetoothEnabled(): Boolean = btAdapter?.isEnabled == true
+
+    fun isWifiEnabled(): Boolean {
+        val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        return wm?.isWifiEnabled == true
+    }
+
+    fun isHotspotEnabled(): Boolean {
+        val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        val byReflect = runCatching {
+            val m = wm?.javaClass?.getDeclaredMethod("isWifiApEnabled")
+            m?.isAccessible = true
+            m?.invoke(wm) as? Boolean == true
+        }.getOrDefault(false)
+        if (byReflect) return true
+        return getActiveSubnets(onlyHotspot = true).isNotEmpty()
+    }
+
+    @SuppressLint("UnspecifiedRegisterReceiverFlag")
+    private fun registerBtReceiver() {
+        if (btReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(BluetoothDevice.ACTION_FOUND)
+            addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED)
+            addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.registerReceiver(btReceiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                context.registerReceiver(btReceiver, filter)
+            }
+            btReceiverRegistered = true
+        }
     }
 
     fun selectMode(mode: ConnectionMode) {
@@ -97,8 +172,8 @@ class RemoteController(private val context: Context) {
             mode = mode, isConnected = false, connectedDevice = null, discoveredDevices = emptyList(),
             statusText = when (mode) {
                 ConnectionMode.BLUETOOTH -> "Bluetooth TV શોધી રહ્યું છે..."
-                ConnectionMode.WIFI -> "Wi-Fi પર Android TV શોધી રહ્યું છે..."
-                ConnectionMode.HOTSPOT -> "Hotspot પર TV સ્કેન થઈ રહ્યું છે..."
+                ConnectionMode.WIFI -> "Wi-Fi પર TV શોધી રહ્યું છે..."
+                ConnectionMode.HOTSPOT -> "Hotspot પર કનેક્ટેડ TV શોધી રહ્યું છે..."
             }
         )
         scanForCurrentMode()
@@ -110,9 +185,9 @@ class RemoteController(private val context: Context) {
 
     fun scanForCurrentMode() {
         when (_state.value.mode) {
-            ConnectionMode.BLUETOOTH -> loadPairedBluetoothDevices()
-            ConnectionMode.WIFI -> { startNsdDiscovery(); scanSubnet(ConnectionMode.WIFI) }
-            ConnectionMode.HOTSPOT -> scanSubnet(ConnectionMode.HOTSPOT)
+            ConnectionMode.BLUETOOTH -> scanBluetoothDevices()
+            ConnectionMode.WIFI -> { startNsdDiscovery(); scanNetwork(ConnectionMode.WIFI) }
+            ConnectionMode.HOTSPOT -> { startNsdDiscovery(); scanNetwork(ConnectionMode.HOTSPOT) }
         }
     }
 
@@ -122,23 +197,22 @@ class RemoteController(private val context: Context) {
             while (isActive) {
                 if (_state.value.autoConnect && !_state.value.isConnected) {
                     val mode = _state.value.mode
-                    if (mode == ConnectionMode.BLUETOOTH) {
-                        prefs.getString("last_bt_mac", null)?.let { connectBluetoothByMac(it) }
-                    } else {
+                    if (mode == ConnectionMode.BLUETOOTH && isBluetoothEnabled()) {
+                        prefs.getString("last_bt_mac", null)?.let { connectBluetoothByMac(it, silent = true) }
+                    } else if (mode != ConnectionMode.BLUETOOTH) {
                         val lastIp = prefs.getString("last_tv_ip", null)
-                        val lastPort = prefs.getInt("last_tv_port", 5555)
-                        if (lastIp != null && checkPortOpen(lastIp, lastPort, 450)) {
-                            _state.value = _state.value.copy(
-                                isConnected = true,
-                                connectedDevice = TvDevice("Android TV", lastIp, mode, lastPort),
-                                statusText = "Auto-Connected ($lastIp)"
-                            )
-                        } else if (!_state.value.isScanning) {
-                            scanSubnet(mode, autoJoin = true)
+                        if (lastIp != null && checkPortOpen(lastIp, 5555, 350)) {
+                            if (adbClient.connect(lastIp, 5555)) {
+                                _state.value = _state.value.copy(
+                                    isConnected = true,
+                                    connectedDevice = TvDevice("Android TV", lastIp, mode, 5555, "ADB Ready"),
+                                    statusText = "Auto-Connected ($lastIp)"
+                                )
+                            }
                         }
                     }
                 }
-                delay(4000)
+                delay(4500)
             }
         }
     }
@@ -153,7 +227,7 @@ class RemoteController(private val context: Context) {
                     if (profile == BluetoothProfile.HID_DEVICE) {
                         hidDevice = proxy as BluetoothHidDevice
                         val sdp = BluetoothHidDeviceAppSdpSettings(
-                            "Remote TV", "Android TV Remote", "Zalavanraj",
+                            "TV Remote", "Bluetooth TV Remote", "Zalavanraj",
                             BluetoothHidDevice.SUBCLASS1_COMBO, hidDescriptor
                         )
                         hidDevice?.registerApp(sdp, null, null, Executors.newSingleThreadExecutor(), object : BluetoothHidDevice.Callback() {
@@ -163,12 +237,12 @@ class RemoteController(private val context: Context) {
                                     prefs.edit().putString("last_bt_mac", device.address).apply()
                                     _state.value = _state.value.copy(
                                         mode = ConnectionMode.BLUETOOTH, isConnected = true,
-                                        connectedDevice = TvDevice(device.name ?: "Bluetooth TV", device.address, ConnectionMode.BLUETOOTH),
+                                        connectedDevice = TvDevice(device.name ?: "Bluetooth TV", device.address, ConnectionMode.BLUETOOTH, 0, "Connected"),
                                         statusText = "BT Connected: ${device.name ?: device.address}"
                                     )
                                 } else if (state == BluetoothProfile.STATE_DISCONNECTED && _state.value.mode == ConnectionMode.BLUETOOTH) {
                                     btConnectedHost = null
-                                    _state.value = _state.value.copy(isConnected = false, statusText = "BT Disconnected — Auto-waiting")
+                                    _state.value = _state.value.copy(isConnected = false, statusText = "BT Disconnected")
                                 }
                             }
                         })
@@ -180,149 +254,225 @@ class RemoteController(private val context: Context) {
     }
 
     @SuppressLint("MissingPermission")
-    fun loadPairedBluetoothDevices() {
+    fun scanBluetoothDevices() {
+        if (!isBluetoothEnabled()) {
+            _state.value = _state.value.copy(isScanning = false, statusText = "પહેલા ફોનનું Bluetooth ચાલુ કરો")
+            return
+        }
+        if (hidDevice == null) setupBluetoothHid()
         runCatching {
             val paired = btAdapter?.bondedDevices?.map {
-                TvDevice(it.name ?: "Bluetooth Device", it.address, ConnectionMode.BLUETOOTH)
+                TvDevice(it.name ?: "Bluetooth Device", it.address, ConnectionMode.BLUETOOTH, 0, "Paired")
             } ?: emptyList()
             _state.value = _state.value.copy(
+                isScanning = true,
                 discoveredDevices = paired,
-                statusText = if (paired.isEmpty()) "પહેલા ફોન Bluetooth માં TV Pair કરો" else "${paired.size} Paired ડિવાઇસ મળ્યા"
+                statusText = if (paired.isEmpty()) "Nearby TV સ્કેન થાય છે... અથવા નીચે 'TV Pair (Visible)' દબાવો" else "${paired.size} Paired + Nearby સ્કેન ચાલુ છે"
             )
-        }.onFailure { _state.value = _state.value.copy(statusText = "Bluetooth Permission આપો") }
+            if (btAdapter?.isDiscovering == true) btAdapter?.cancelDiscovery()
+            btAdapter?.startDiscovery()
+        }.onFailure {
+            _state.value = _state.value.copy(isScanning = false, statusText = "Bluetooth & Location પરમિશન આપો")
+        }
     }
 
     @SuppressLint("MissingPermission")
-    fun connectBluetoothByMac(mac: String) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
+    fun connectBluetoothByMac(mac: String, silent: Boolean = false) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P || !isBluetoothEnabled()) return
         runCatching {
+            if (btAdapter?.isDiscovering == true) btAdapter?.cancelDiscovery()
             val dev = btAdapter?.getRemoteDevice(mac) ?: return
             prefs.edit().putString("last_bt_mac", mac).apply()
-            hidDevice?.connect(dev)
-            _state.value = _state.value.copy(statusText = "Bluetooth કનેક્ટ થઈ રહ્યું છે...")
+            if (dev.bondState != BluetoothDevice.BOND_BONDED) {
+                if (!silent) {
+                    _state.value = _state.value.copy(statusText = "Pair રિક્વેસ્ટ મોકલી — TV પર OK દબાવો")
+                    dev.createBond()
+                }
+                return
+            }
+            if (hidDevice == null) setupBluetoothHid()
+            val ok = hidDevice?.connect(dev) == true
+            if (!silent) {
+                _state.value = _state.value.copy(
+                    statusText = if (ok) "Bluetooth Remote કનેક્ટ થાય છે..." else "TV પર 'Pair Remote' ખોલી નીચે 'TV Pair (Visible)' દબાવો"
+                )
+            }
         }
     }
 
     fun connectManualIp(ip: String, port: Int = 5555) {
         scope.launch {
-            _state.value = _state.value.copy(statusText = "$ip સાથે કનેક્ટ થઈ રહ્યું છે...")
-            val activePort = when {
-                checkPortOpen(ip, port, 700) -> port
-                checkPortOpen(ip, 6466, 700) -> 6466
-                else -> -1
+            _state.value = _state.value.copy(statusText = "$ip સાથે ADB કનેક્ટ થાય છે...")
+            val portOpen = checkPortOpen(ip, port, 900)
+            if (!portOpen) {
+                val alive = checkPortOpen(ip, 6466, 500) || checkPortOpen(ip, 8008, 500) || isHostAlive(ip, 450)
+                _state.value = _state.value.copy(
+                    isConnected = false,
+                    statusText = if (alive) "$ip પર TV મળ્યું, પણ TV માં USB/Network Debugging ચાલુ નથી" else "$ip પર કોઈ TV મળ્યું નથી"
+                )
+                return@launch
             }
-            if (activePort != -1) {
-                prefs.edit().putString("last_tv_ip", ip).putInt("last_tv_port", activePort).apply()
+            val authed = adbClient.connect(ip, port) {
+                _state.value = _state.value.copy(statusText = "TV સ્ક્રીન પર 'Allow USB debugging' માં OK દબાવો!")
+            }
+            if (authed) {
+                prefs.edit().putString("last_tv_ip", ip).apply()
                 _state.value = _state.value.copy(
                     isConnected = true,
-                    connectedDevice = TvDevice("Android TV", ip, _state.value.mode, activePort),
-                    statusText = "Connected: $ip ($activePort)"
+                    connectedDevice = TvDevice("Android TV", ip, _state.value.mode, port, "ADB Ready"),
+                    statusText = "Connected: $ip"
                 )
             } else {
-                _state.value = _state.value.copy(statusText = "$ip પર TV મળ્યું નથી")
+                _state.value = _state.value.copy(statusText = "TV પર Allow દબાવ્યું નથી — ફરી Connect દબાવો")
             }
         }
     }
 
     fun connectDevice(device: TvDevice) {
         if (device.mode == ConnectionMode.BLUETOOTH) connectBluetoothByMac(device.address)
-        else connectManualIp(device.address, device.port)
+        else connectManualIp(device.address, 5555)
     }
 
     @Suppress("DEPRECATION")
     private fun startNsdDiscovery() {
-        runCatching {
-            nsdListener?.let { runCatching { nsdManager?.stopServiceDiscovery(it) } }
-            val listener = object : NsdManager.DiscoveryListener {
-                override fun onDiscoveryStarted(regType: String) {}
-                override fun onServiceFound(service: NsdServiceInfo) {
-                    nsdManager?.resolveService(service, object : NsdManager.ResolveListener {
-                        override fun onResolveFailed(si: NsdServiceInfo, code: Int) {}
-                        override fun onServiceResolved(si: NsdServiceInfo) {
-                            val ip = si.host?.hostAddress ?: return
-                            addDiscoveredDevice(TvDevice(si.serviceName, ip, _state.value.mode, si.port))
-                        }
-                    })
+        nsdListeners.forEach { runCatching { nsdManager?.stopServiceDiscovery(it) } }
+        nsdListeners.clear()
+        listOf("_androidtvremote2._tcp.", "_googlecast._tcp.", "_adb._tcp.").forEach { serviceType ->
+            runCatching {
+                val listener = object : NsdManager.DiscoveryListener {
+                    override fun onDiscoveryStarted(regType: String) {}
+                    override fun onServiceFound(service: NsdServiceInfo) {
+                        nsdManager?.resolveService(service, object : NsdManager.ResolveListener {
+                            override fun onResolveFailed(si: NsdServiceInfo, code: Int) {}
+                            override fun onServiceResolved(si: NsdServiceInfo) {
+                                val ip = si.host?.hostAddress ?: return
+                                val tag = if (serviceType.contains("adb")) "ADB Ready" else "TV મળ્યું"
+                                addDiscoveredDevice(TvDevice(si.serviceName, ip, _state.value.mode, 5555, tag))
+                            }
+                        })
+                    }
+                    override fun onServiceLost(service: NsdServiceInfo) {}
+                    override fun onDiscoveryStopped(st: String) {}
+                    override fun onStartDiscoveryFailed(st: String, code: Int) {}
+                    override fun onStopDiscoveryFailed(st: String, code: Int) {}
                 }
-                override fun onServiceLost(service: NsdServiceInfo) {}
-                override fun onDiscoveryStopped(serviceType: String) {}
-                override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {}
-                override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
+                nsdListeners.add(listener)
+                nsdManager?.discoverServices(serviceType, NsdManager.PROTOCOL_DNS_SD, listener)
             }
-            nsdListener = listener
-            nsdManager?.discoverServices("_androidtvremote2._tcp.", NsdManager.PROTOCOL_DNS_SD, listener)
         }
     }
 
-    private fun scanSubnet(mode: ConnectionMode, autoJoin: Boolean = false) {
-        scope.launch {
+    private fun scanNetwork(mode: ConnectionMode) {
+        scanJob?.cancel()
+        scanJob = scope.launch {
             _state.value = _state.value.copy(isScanning = true)
-            val prefixes = getLocalSubnetPrefixes(mode)
-            val found = mutableListOf<TvDevice>()
-            prefixes.forEach { prefix ->
-                (1..254).chunked(32).forEach { chunk ->
+            val subnets = getActiveSubnets(onlyHotspot = (mode == ConnectionMode.HOTSPOT)).ifEmpty {
+                getActiveSubnets(onlyHotspot = false)
+            }
+            if (subnets.isEmpty()) {
+                _state.value = _state.value.copy(
+                    isScanning = false,
+                    statusText = if (mode == ConnectionMode.HOTSPOT) "પહેલા ફોનનું Hotspot ચાલુ કરી TV જોડો" else "પહેલા ફોનનું Wi-Fi ચાલુ કરો"
+                )
+                return@launch
+            }
+
+            // 1. Fast ARP table check (works on many phones)
+            readArpIps().forEach { ip ->
+                launch { probeIp(ip, mode, deepPing = true) }
+            }
+
+            // 2. Full subnet scan (skip phone's own IP)
+            subnets.forEach { (prefix, myLast) ->
+                (1..254).filter { it != myLast }.chunked(28).forEach { chunk ->
                     chunk.map { last ->
-                        async {
-                            val ip = "$prefix.$last"
-                            when {
-                                checkPortOpen(ip, 5555, 160) -> TvDevice("Android TV (ADB)", ip, mode, 5555)
-                                checkPortOpen(ip, 6466, 160) -> TvDevice("Android TV", ip, mode, 6466)
-                                else -> null
+                        async { probeIp("$prefix.$last", mode, deepPing = (mode == ConnectionMode.HOTSPOT)) }
+                    }.awaitAll()
+                }
+            }
+
+            _state.value = _state.value.copy(
+                isScanning = false,
+                statusText = if (_state.value.discoveredDevices.isEmpty())
+                    "કોઈ TV મળ્યું નથી — TV તમારા ${if (mode == ConnectionMode.HOTSPOT) "Hotspot" else "Wi-Fi"} સાથે જોડાયેલું છે?"
+                else "${_state.value.discoveredDevices.size} ડિવાઇસ મળ્યા — નામ પર ટચ કરી કનેક્ટ કરો"
+            )
+        }
+    }
+
+    private fun probeIp(ip: String, mode: ConnectionMode, deepPing: Boolean) {
+        val adbOpen = checkPortOpen(ip, 5555, 240)
+        val tvPort = if (!adbOpen) checkPortOpen(ip, 6466, 220) || checkPortOpen(ip, 8008, 220) || checkPortOpen(ip, 7000, 200) else false
+        val reachable = if (!adbOpen && !tvPort && deepPing) isHostAlive(ip, 260) else false
+        if (adbOpen || tvPort || reachable) {
+            val host = runCatching {
+                val h = InetAddress.getByName(ip).canonicalHostName
+                if (h.isNullOrBlank() || h == ip) "Android TV" else h.removeSuffix(".local")
+            }.getOrDefault("Android TV")
+            val tag = when {
+                adbOpen -> "ADB Ready"
+                tvPort -> "TV (ADB બંધ)"
+                else -> "Connected Device"
+            }
+            addDiscoveredDevice(TvDevice(host, ip, mode, 5555, tag))
+        }
+    }
+
+    private fun readArpIps(): List<String> = runCatching {
+        File("/proc/net/arp").readLines().drop(1).mapNotNull { line ->
+            val parts = line.trim().split(Regex("\\s+"))
+            if (parts.size >= 4 && parts[2] != "0x0" && parts[3] != "00:00:00:00:00:00") parts[0] else null
+        }
+    }.getOrDefault(emptyList())
+
+    private fun getActiveSubnets(onlyHotspot: Boolean): List<Pair<String, Int>> {
+        val out = linkedSetOf<Pair<String, Int>>()
+        runCatching {
+            val ifs = NetworkInterface.getNetworkInterfaces()
+            while (ifs.hasMoreElements()) {
+                val nif = ifs.nextElement()
+                if (!nif.isUp || nif.isLoopback) continue
+                val n = nif.name.lowercase()
+                if (n.startsWith("rmnet") || n.startsWith("ccmni") || n.startsWith("pdp") || n.startsWith("tun")) continue
+                val isAp = n.contains("ap") || n.startsWith("swlan") || n == "wlan1" || n.contains("tether")
+                val addrs = nif.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val a = addrs.nextElement()
+                    if (a is Inet4Address && !a.isLoopbackAddress) {
+                        val ip = a.hostAddress ?: continue
+                        val parts = ip.split(".")
+                        if (parts.size == 4) {
+                            val prefix = "${parts[0]}.${parts[1]}.${parts[2]}"
+                            val last = parts[3].toIntOrNull() ?: 1
+                            if (!onlyHotspot || isAp || prefix == "192.168.43") {
+                                out.add(prefix to last)
                             }
                         }
-                    }.awaitAll().filterNotNull().forEach { tv ->
-                        found.add(tv)
-                        addDiscoveredDevice(tv)
                     }
                 }
             }
-            _state.value = _state.value.copy(isScanning = false)
-            if (autoJoin && found.isNotEmpty() && !_state.value.isConnected) {
-                val first = found.first()
-                prefs.edit().putString("last_tv_ip", first.address).putInt("last_tv_port", first.port).apply()
-                _state.value = _state.value.copy(
-                    isConnected = true, connectedDevice = first, statusText = "Auto-Connected: ${first.address}"
-                )
-            } else if (!_state.value.isConnected && found.isEmpty()) {
-                _state.value = _state.value.copy(statusText = "TV મળ્યું નથી — TV ચાલુ થતાં જ Auto-Connect થશે")
-            }
         }
+        return out.toList()
     }
 
     private fun addDiscoveredDevice(device: TvDevice) {
         val current = _state.value.discoveredDevices.toMutableList()
-        if (current.none { it.address == device.address }) {
+        val idx = current.indexOfFirst { it.address == device.address }
+        if (idx == -1) {
             current.add(device)
-            _state.value = _state.value.copy(discoveredDevices = current)
+        } else if (device.tag == "ADB Ready" || (current[idx].name == "Android TV" && device.name != "Android TV")) {
+            current[idx] = device
         }
+        _state.value = _state.value.copy(discoveredDevices = current)
     }
 
-    private fun getLocalSubnetPrefixes(mode: ConnectionMode): List<String> {
-        val result = mutableSetOf<String>()
-        if (mode == ConnectionMode.HOTSPOT) result.add("192.168.43")
-        runCatching {
-            val interfaces = NetworkInterface.getNetworkInterfaces()
-            while (interfaces.hasMoreElements()) {
-                val nif = interfaces.nextElement()
-                if (!nif.isUp || nif.isLoopback) continue
-                val addrs = nif.inetAddresses
-                while (addrs.hasMoreElements()) {
-                    val addr = addrs.nextElement()
-                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
-                        val parts = (addr.hostAddress ?: continue).split(".")
-                        if (parts.size == 4) result.add("${parts[0]}.${parts[1]}.${parts[2]}")
-                    }
-                }
-            }
-        }
-        return result.toList()
-    }
+    private fun checkPortOpen(ip: String, port: Int, timeoutMs: Int): Boolean = try {
+        Socket().use { it.connect(InetSocketAddress(ip, port), timeoutMs); true }
+    } catch (_: Exception) { false }
 
-    private fun checkPortOpen(ip: String, port: Int, timeoutMs: Int): Boolean {
-        return try {
-            Socket().use { it.connect(InetSocketAddress(ip, port), timeoutMs); true }
-        } catch (_: Exception) { false }
-    }
+    private fun isHostAlive(ip: String, timeoutMs: Int): Boolean = try {
+        InetAddress.getByName(ip).isReachable(timeoutMs)
+    } catch (_: Exception) { false }
 
     @SuppressLint("MissingPermission")
     fun sendKey(key: RemoteKey) {
@@ -334,16 +484,16 @@ class RemoteController(private val context: Context) {
                 if (host != null && hid != null) {
                     if (key.kbCode != 0) {
                         hid.sendReport(host, 1, byteArrayOf(0, 0, key.kbCode.toByte(), 0, 0, 0, 0, 0))
-                        delay(45)
+                        delay(40)
                         hid.sendReport(host, 1, ByteArray(8))
                     } else if (key.consumerCode != 0) {
                         val lo = (key.consumerCode and 0xFF).toByte()
                         val hi = ((key.consumerCode shr 8) and 0xFF).toByte()
                         hid.sendReport(host, 2, byteArrayOf(lo, hi))
-                        delay(45)
+                        delay(40)
                         hid.sendReport(host, 2, byteArrayOf(0, 0))
                     } else if (key.appPkg != null) {
-                        _state.value = st.copy(statusText = "એપ લોન્ચ કરવા Wi-Fi/Hotspot વાપરો")
+                        _state.value = st.copy(statusText = "એપ ખોલવા Wi-Fi/Hotspot વાપરો")
                     }
                     return@launch
                 }
@@ -351,42 +501,31 @@ class RemoteController(private val context: Context) {
             val ip = st.connectedDevice?.address ?: prefs.getString("last_tv_ip", null)
             if (ip != null) {
                 val cmd = if (key.appPkg != null) {
-                    "shell:monkey -p ${key.appPkg} -c android.intent.category.LEANBACK_LAUNCHER 1 || monkey -p ${key.appPkg} 1"
+                    "monkey -p ${key.appPkg} -c android.intent.category.LEANBACK_LAUNCHER 1 || monkey -p ${key.appPkg} 1"
                 } else {
-                    "shell:input keyevent ${key.adbKey}"
+                    "input keyevent ${key.adbKey}"
                 }
-                sendAdbCommand(ip, cmd)
+                val ok = adbClient.execShell(ip, 5555, cmd) {
+                    _state.value = _state.value.copy(statusText = "TV સ્ક્રીન પર 'Allow USB debugging' માં OK દબાવો!")
+                }
+                if (!ok) {
+                    _state.value = _state.value.copy(isConnected = false, statusText = "કનેક્શન તૂટી ગયું — ફરી કનેક્ટ કરો")
+                }
             } else {
-                _state.value = st.copy(statusText = "પહેલા ઉપરથી TV કનેક્ટ કરો")
+                _state.value = st.copy(statusText = "ઉપર ખૂણાના મેનુમાંથી TV કનેક્ટ કરો")
             }
         }
-    }
-
-    private fun sendAdbCommand(ip: String, command: String) {
-        runCatching {
-            Socket().use { socket ->
-                socket.connect(InetSocketAddress(ip, 5555), 800)
-                val out = DataOutputStream(socket.getOutputStream())
-                writeAdbPacket(out, 0x4e584e43, 0x01000000, 4096, "host::".toByteArray() + byteArrayOf(0))
-                Thread.sleep(60)
-                writeAdbPacket(out, 0x4e45504f, 1, 0, command.toByteArray() + byteArrayOf(0))
-                out.flush()
-            }
-        }
-    }
-
-    private fun writeAdbPacket(out: DataOutputStream, cmd: Int, arg0: Int, arg1: Int, data: ByteArray) {
-        val checksum = data.sumOf { it.toInt() and 0xFF }
-        val header = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN)
-            .putInt(cmd).putInt(arg0).putInt(arg1).putInt(data.size).putInt(checksum).putInt(cmd xor -1)
-            .array()
-        out.write(header)
-        out.write(data)
     }
 
     fun release() {
+        scanJob?.cancel()
         autoLoopJob?.cancel()
+        adbClient.close()
         scope.cancel()
-        nsdListener?.let { runCatching { nsdManager?.stopServiceDiscovery(it) } }
+        nsdListeners.forEach { runCatching { nsdManager?.stopServiceDiscovery(it) } }
+        if (btReceiverRegistered) {
+            runCatching { context.unregisterReceiver(btReceiver) }
+            btReceiverRegistered = false
+        }
     }
 }
