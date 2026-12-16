@@ -3,8 +3,8 @@ package com.zalavanraj.remotetv
 import android.app.Activity
 import android.content.Intent
 import android.graphics.Color
+import android.os.Build
 import android.os.Bundle
-import android.provider.Settings
 import android.view.Gravity
 import android.widget.Button
 import android.widget.LinearLayout
@@ -18,6 +18,7 @@ class TvMainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        startReceiverService()
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -27,7 +28,7 @@ class TvMainActivity : Activity() {
         }
 
         val title = TextView(this).apply {
-            text = "Remote TV Receiver (v1.5.0)"
+            text = "Remote TV Receiver (v1.5.1)"
             textSize = 28f
             setTextColor(Color.parseColor("#38BDF8"))
             gravity = Gravity.CENTER
@@ -42,17 +43,18 @@ class TvMainActivity : Activity() {
         ipView = TextView(this).apply {
             textSize = 18f
             setTextColor(Color.parseColor("#CBD5E1"))
-            setPadding(0, 0, 0, 36)
+            setPadding(0, 0, 0, 32)
             gravity = Gravity.CENTER
         }
 
         val btn = Button(this).apply {
-            text = "Accessibility સેટિંગ ખોલો (ON કરો)"
+            text = "સર્વિસ રીસ્ટાર્ટ કરો"
             textSize = 18f
             isFocusable = true
             isFocusableInTouchMode = true
             setOnClickListener {
-                runCatching { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                startReceiverService()
+                refreshUi()
             }
         }
 
@@ -66,10 +68,23 @@ class TvMainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        val on = TvRemoteService.isRunning
-        statusView.text = if (on) "સ્ટેટસ: ચાલુ છે (ફોન Remote થી કનેક્ટ થવા તૈયાર)" else "સ્ટેટસ: બંધ છે — નીચે બટન દબાવી 'Remote TV Receiver' ON કરો"
-        statusView.setTextColor(if (on) Color.parseColor("#22C55E") else Color.parseColor("#F59E0B"))
-        ipView.text = "TV IP: ${getLocalIp()}  |  Port: ${TvRemoteService.TCP_PORT}"
+        startReceiverService()
+        refreshUi()
+    }
+
+    private fun startReceiverService() {
+        val svc = Intent(this, TvBackgroundService::class.java)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(svc)
+        } else {
+            startService(svc)
+        }
+    }
+
+    private fun refreshUi() {
+        statusView.text = "સ્ટેટસ: ચાલુ છે (Accessibility વગર બેકગ્રાઉન્ડમાં એક્ટિવ)"
+        statusView.setTextColor(Color.parseColor("#22C55E"))
+        ipView.text = "TV IP: ${getLocalIp()}  |  Port: ${TvBackgroundService.TCP_PORT}"
     }
 
     private fun getLocalIp(): String {
