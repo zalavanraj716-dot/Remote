@@ -126,13 +126,13 @@ class TvBackgroundService : Service() {
         val key = cmd.removePrefix("KEY:").trim()
         val audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         when (key) {
-            "VOL_UP" -> audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
-            "VOL_DOWN" -> audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+            "VOL_UP" -> audio.adjustVolume(AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+            "VOL_DOWN" -> audio.adjustVolume(AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
             "MUTE" -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_TOGGLE_MUTE, AudioManager.FLAG_SHOW_UI)
+                    audio.adjustVolume(AudioManager.ADJUST_TOGGLE_MUTE, AudioManager.FLAG_SHOW_UI)
                 } else {
-                    audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+                    audio.adjustVolume(AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
                 }
             }
             "HOME" -> {
@@ -172,10 +172,18 @@ class TvBackgroundService : Service() {
 
     private fun launchApp(pkg: String) {
         val pm = packageManager
-        val intent = pm.getLeanbackLaunchIntentForPackage(pkg) ?: pm.getLaunchIntentForPackage(pkg)
-        if (intent != null) {
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            runCatching { startActivity(intent) }
+        val candidates = if (pkg.contains("youtube")) {
+            listOf(pkg, "com.google.android.youtube", "com.teamsmart.videomanager.tv", "com.zalavanraj.playtv")
+        } else {
+            listOf(pkg)
+        }
+        for (pName in candidates) {
+            val intent = pm.getLeanbackLaunchIntentForPackage(pName) ?: pm.getLaunchIntentForPackage(pName)
+            if (intent != null) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                runCatching { startActivity(intent) }
+                return
+            }
         }
     }
 }

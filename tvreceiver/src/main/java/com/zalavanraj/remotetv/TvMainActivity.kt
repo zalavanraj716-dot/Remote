@@ -28,7 +28,7 @@ class TvMainActivity : Activity() {
         }
 
         val title = TextView(this).apply {
-            text = "Remote TV Receiver (v1.5.1)"
+            text = "Remote TV Receiver (v1.5.2)"
             textSize = 28f
             setTextColor(Color.parseColor("#38BDF8"))
             gravity = Gravity.CENTER
@@ -62,6 +62,17 @@ class TvMainActivity : Activity() {
         root.addView(statusView)
         root.addView(ipView)
         root.addView(btn)
+
+        val settingsBtn = Button(this).apply {
+            text = "છુપાયેલું Android Settings ખોલો (Accessibility/ADB)"
+            textSize = 16f
+            isFocusable = true
+            isFocusableInTouchMode = true
+            setOnClickListener {
+                runCatching { startActivity(Intent(android.provider.Settings.ACTION_SETTINGS)) }
+            }
+        }
+        root.addView(settingsBtn)
         setContentView(root)
         btn.requestFocus()
     }

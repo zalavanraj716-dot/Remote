@@ -11,8 +11,8 @@ android {
         applicationId = "com.zalavanraj.remotetv"
         minSdk = 21
         targetSdk = 34
-        versionCode = 9
-        versionName = "1.5.1"
+        versionCode = 10
+        versionName = "1.5.2"
     }
 
     compileOptions {
