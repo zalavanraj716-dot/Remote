@@ -18,6 +18,8 @@ import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.Socket
 import java.util.concurrent.Executors
 
@@ -201,7 +203,13 @@ class RemoteController(private val context: Context) {
                         prefs.getString("last_bt_mac", null)?.let { connectBluetoothByMac(it, silent = true) }
                     } else if (mode != ConnectionMode.BLUETOOTH) {
                         val lastIp = prefs.getString("last_tv_ip", null)
-                        if (lastIp != null && checkPortOpen(lastIp, 5555, 350)) {
+                        if (lastIp != null && checkPortOpen(lastIp, 8765, 350)) {
+                            _state.value = _state.value.copy(
+                                isConnected = true,
+                                connectedDevice = TvDevice("Android TV", lastIp, mode, 8765, "TV Receiver"),
+                                statusText = "Auto-Connected ($lastIp)"
+                            )
+                        } else if (lastIp != null && checkPortOpen(lastIp, 5555, 350)) {
                             if (adbClient.connect(lastIp, 5555)) {
                                 _state.value = _state.value.copy(
                                     isConnected = true,
@@ -300,10 +308,19 @@ class RemoteController(private val context: Context) {
         }
     }
 
-    fun connectManualIp(ip: String, port: Int = 5555) {
+    fun connectManualIp(ip: String, port: Int = 8765) {
         scope.launch {
-            _state.value = _state.value.copy(statusText = "$ip સાથે ADB કનેક્ટ થાય છે...")
-            val portOpen = checkPortOpen(ip, port, 900)
+            _state.value = _state.value.copy(statusText = "$ip સાથે કનેક્ટ થાય છે...")
+            if (checkPortOpen(ip, 8765, 900)) {
+                prefs.edit().putString("last_tv_ip", ip).putInt("last_tv_port", 8765).apply()
+                _state.value = _state.value.copy(
+                    isConnected = true,
+                    connectedDevice = TvDevice("Daiwa Android TV", ip, _state.value.mode, 8765, "TV Receiver"),
+                    statusText = "Connected: $ip (TV Receiver)"
+                )
+                return@launch
+            }
+            val portOpen = checkPortOpen(ip, 5555, 800)
             if (!portOpen) {
                 val alive = checkPortOpen(ip, 6466, 500) || checkPortOpen(ip, 8008, 500) || isHostAlive(ip, 450)
                 _state.value = _state.value.copy(
@@ -330,7 +347,7 @@ class RemoteController(private val context: Context) {
 
     fun connectDevice(device: TvDevice) {
         if (device.mode == ConnectionMode.BLUETOOTH) connectBluetoothByMac(device.address)
-        else connectManualIp(device.address, 5555)
+        else connectManualIp(device.address, device.port)
     }
 
     @Suppress("DEPRECATION")
@@ -377,6 +394,9 @@ class RemoteController(private val context: Context) {
                 return@launch
             }
 
+            // 0. Fast UDP broadcast for Remote TV Receiver (port 8766)
+            launch { discoverTvReceiverUdp(mode) }
+
             // 1. Fast ARP table check (works on many phones)
             readArpIps().forEach { ip ->
                 launch { probeIp(ip, mode, deepPing = true) }
@@ -401,20 +421,23 @@ class RemoteController(private val context: Context) {
     }
 
     private fun probeIp(ip: String, mode: ConnectionMode, deepPing: Boolean) {
-        val adbOpen = checkPortOpen(ip, 5555, 240)
-        val tvPort = if (!adbOpen) checkPortOpen(ip, 6466, 220) || checkPortOpen(ip, 8008, 220) || checkPortOpen(ip, 7000, 200) else false
-        val reachable = if (!adbOpen && !tvPort && deepPing) isHostAlive(ip, 260) else false
-        if (adbOpen || tvPort || reachable) {
+        val rxOpen = checkPortOpen(ip, 8765, 240)
+        val adbOpen = if (!rxOpen) checkPortOpen(ip, 5555, 220) else false
+        val tvPort = if (!rxOpen && !adbOpen) checkPortOpen(ip, 6466, 200) || checkPortOpen(ip, 8008, 200) else false
+        val reachable = if (!rxOpen && !adbOpen && !tvPort && deepPing) isHostAlive(ip, 240) else false
+        if (rxOpen || adbOpen || tvPort || reachable) {
             val host = runCatching {
                 val h = InetAddress.getByName(ip).canonicalHostName
                 if (h.isNullOrBlank() || h == ip) "Android TV" else h.removeSuffix(".local")
             }.getOrDefault("Android TV")
+            val port = if (rxOpen) 8765 else 5555
             val tag = when {
+                rxOpen -> "TV Receiver Ready"
                 adbOpen -> "ADB Ready"
-                tvPort -> "TV (ADB બંધ)"
+                tvPort -> "TV (Receiver નાખો)"
                 else -> "Connected Device"
             }
-            addDiscoveredDevice(TvDevice(host, ip, mode, 5555, tag))
+            addDiscoveredDevice(TvDevice(host, ip, mode, port, tag))
         }
     }
 
@@ -499,6 +522,13 @@ class RemoteController(private val context: Context) {
                 }
             }
             val ip = st.connectedDevice?.address ?: prefs.getString("last_tv_ip", null)
+            val port = st.connectedDevice?.port ?: prefs.getInt("last_tv_port", 8765)
+            if (ip != null && port == 8765) {
+                val payload = if (key.appPkg != null) "APP:${key.appPkg}\n" else "KEY:${key.name}\n"
+                val ok = sendTvReceiverCommand(ip, payload)
+                if (!ok) _state.value = _state.value.copy(isConnected = false, statusText = "TV Receiver બંધ છે — TV માં ચેક કરો")
+                return@launch
+            }
             if (ip != null) {
                 val cmd = if (key.appPkg != null) {
                     "monkey -p ${key.appPkg} -c android.intent.category.LEANBACK_LAUNCHER 1 || monkey -p ${key.appPkg} 1"
@@ -516,6 +546,46 @@ class RemoteController(private val context: Context) {
             }
         }
     }
+
+    private fun discoverTvReceiverUdp(mode: ConnectionMode) {
+        runCatching {
+            DatagramSocket().use { sock ->
+                sock.broadcast = true
+                sock.soTimeout = 1200
+                val data = "REMOTE_TV_DISCOVER".toByteArray()
+                sock.send(DatagramPacket(data, data.size, InetAddress.getByName("255.255.255.255"), 8766))
+                val buf = ByteArray(256)
+                val end = System.currentTimeMillis() + 1400
+                while (System.currentTimeMillis() < end) {
+                    val pkt = DatagramPacket(buf, buf.size)
+                    sock.receive(pkt)
+                    val msg = String(pkt.data, 0, pkt.length).trim()
+                    if (msg.startsWith("REMOTE_TV_HERE|")) {
+                        val parts = msg.split("|")
+                        val name = parts.getOrElse(1) { "Android TV" }
+                        val ip = pkt.address.hostAddress ?: continue
+                        val tv = TvDevice(name, ip, mode, 8765, "TV Receiver Ready")
+                        addDiscoveredDevice(tv)
+                        if (_state.value.autoConnect && !_state.value.isConnected) {
+                            prefs.edit().putString("last_tv_ip", ip).putInt("last_tv_port", 8765).apply()
+                            _state.value = _state.value.copy(
+                                isConnected = true, connectedDevice = tv, statusText = "Auto-Connected: $name"
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun sendTvReceiverCommand(ip: String, payload: String): Boolean = try {
+        Socket().use { s ->
+            s.connect(InetSocketAddress(ip, 8765), 700)
+            s.getOutputStream().write(payload.toByteArray())
+            s.getOutputStream().flush()
+            true
+        }
+    } catch (_: Exception) { false }
 
     fun release() {
         scanJob?.cancel()

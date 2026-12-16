@@ -13,4 +13,4 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "remote"
-include(":app")
+include(":app", ":tvreceiver")
